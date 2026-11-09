@@ -55,6 +55,18 @@ func errorChecker(err error) {
 	}
 }
 
+type structWithEmbeddeCloser struct {
+	io.Closer
+}
+
+type CloserWithEmbeddeCloser struct {
+	io.Closer
+}
+
+func (c *CloserWithEmbeddeCloser) Close() error {
+	return c.Closer.Close()
+}
+
 // someFunc creates a Closer object but doesn't call close nor returns it, so it should be reported by the analyzer
 func someFunc() {
 	e := newValCloser() // want "^Close is not called( on e)?$"
@@ -297,6 +309,34 @@ func main() {
 	w := structWithCloser{field1: &ptrCloser{}}
 	w.field1.Close() // multiple SelectorExpr
 
+	w1 := structWithCloser{field1: &ptrCloser{}} // want "Close is not called"
+	_ = w1
+
+	w22 := &ptrCloser{}
+	w2 := structWithCloser{field1: w22}
+	w2.field1.Close() // close w22 via struct field
+
+	w3 := returnCloserInStruct() // FIXME; we should get a warning
+	_ = w3
+
+	// FIXME: should it only be flagged in one place?
+	wx11 := &ptrCloser{}                         // want "Close is not called"
+	wx1 := structWithEmbeddeCloser{Closer: wx11} // want "Close is not called"
+	_ = wx1
+
+	wx22 := &ptrCloser{}                         // FIXME; we shouldn't get a warning // want "Close is not called"
+	wx2 := structWithEmbeddeCloser{Closer: wx22} // FIXME; we shouldn't get a warning // want "Close is not called"
+	wx2.Close()                                  // also closes wx22
+
+	// FIXME: should it only be flagged in one place?
+	wx33 := &ptrCloser{}                         // want "Close is not called"
+	wx3 := CloserWithEmbeddeCloser{Closer: wx33} // want "Close is not called"
+	_ = wx3
+
+	wx44 := &ptrCloser{}
+	wx4 := CloserWithEmbeddeCloser{Closer: wx44}
+	wx4.Close() // also closes wx44
+
 	var x io.ReadCloser = &readClose{} // want "^Close is not called( on x)?$"
 	_ = x
 
@@ -351,8 +391,20 @@ func returnCloserCallInFuncWithExtra() (func() error, int) {
 	}, 1
 }
 
-func returnGenericCleanup() func(string) int {
+func returnGenericCleanupFunc() func(string) int {
 	a := &ptrCloser{}
+	return func(_ string) int {
+		a.Close()
+		return 1
+	}
+}
+
+// same as above but not a closure
+func returnGenericCleanupFunc2() func(string) int {
+	a := &ptrCloser{} // FIXME: we get a warning but shouldn't // want "Close is not called"
+	return createCleanup(a)
+}
+func createCleanup(a io.Closer) func(string) int {
 	return func(_ string) int {
 		a.Close()
 		return 1
@@ -363,6 +415,32 @@ func returnCleanupWithoutClose() func() {
 	a := &ptrCloser{}
 	a.Close()
 	return func() {}
+}
+
+// Close call in wrappers Close func
+type myStruct struct {
+	c io.Closer
+}
+
+func (m myStruct) Close() error {
+	return m.c.Close()
+}
+func returnNewStructWithCloser() myStruct {
+	a := &ptrCloser{}
+	return myStruct{c: a}
+}
+
+// Close call in wrappers cleanup func
+type myStruct2 struct {
+	c io.Closer
+}
+
+func (m myStruct2) Cleanup() error {
+	return m.c.Close()
+}
+func returnNewStructWithCleanupFunc() myStruct2 {
+	a := &ptrCloser{}
+	return myStruct2{c: a}
 }
 
 /*
@@ -382,23 +460,31 @@ func trackCloseCalledInCleanup() {
 	_ = b
 	c, _ := returnCloserCallInFuncWithExtra() // want "Cleanup with Close is not called( on c)?$"
 	_ = c
-	d := returnGenericCleanup() // want "Cleanup with Close is not called( on d)?$"
+	d := returnGenericCleanupFunc() // want "Cleanup with Close is not called( on d)?$"
 	_ = d
+	dd := returnNewStructWithCloser() // want "Close is not called"
+	_ = dd
+	i := returnNewStructWithCleanupFunc() // FIXME: we should get a warning but we don't // The close of the inner value still needs to be called, via the cleanup function
+	_ = i
 	e := returnCloserMethod()
 	e()
 	f := returnCloserCallInFunc()
 	f()
 	g, _ := returnCloserCallInFuncWithExtra()
 	g()
-	h := returnGenericCleanup()
+	h := returnGenericCleanupFunc()
 	h("")
+	hh := returnNewStructWithCloser()
+	hh.Close()
+	ii := returnNewStructWithCleanupFunc()
+	ii.Cleanup()
 	/*
 		// this is raising a warning, even though the Close was already called before it was returned
 		g := returnCloserCallInFuncPreClosed()
 		_ = g
 	*/
-	i := returnCleanupWithoutClose()
-	_ = i
+	z := returnCleanupWithoutClose()
+	_ = z
 
 }
 
