@@ -3,6 +3,7 @@ package testdata
 import (
 	"fmt"
 	"io"
+	"net/http"
 	"os"
 )
 
@@ -94,7 +95,6 @@ func returnCloserInStruct2() structWithCloser {
 	a := &ptrCloser{} // ok: escapes via the returned struct literal
 	return structWithCloser{field1: a}
 }
-
 
 func borrowedWriter(w io.Writer) bool {
 	f, ok := w.(*os.File) // should not be flagged, since f is the same underlying value as w and it's not ours to close
@@ -400,6 +400,88 @@ func trackCloseCalledInCleanup() {
 	i := returnCleanupWithoutClose()
 	_ = i
 
+}
+
+// closer wrap
+func callsWrap(w http.ResponseWriter, r *http.Request) {
+	// a.Close is the same as r.Body.Close(). Since we get r, this is not ours to close (rule of the linter)
+	// I do see that in this specific example with http handlers, we should be closing r.Body even though we receive it.
+	a := http.MaxBytesReader(w, r.Body, 1<<20)
+	_ = a
+}
+
+func callsWrapAroundOwned(w http.ResponseWriter) {
+	r := &readClose{} // want "^Close is not called( on r)?$"
+	a := http.MaxBytesReader(w, r, 1<<20)
+	_ = a
+}
+
+func closesWrapAroundOwned(w http.ResponseWriter) {
+	r := &readClose{}
+	a := http.MaxBytesReader(w, r, 1<<20)
+	defer a.Close()
+}
+
+func closesWrapAroundOwned2(w http.ResponseWriter) {
+	r := &readClose{}
+	a := http.MaxBytesReader(w, r, 1<<20)
+	_ = a
+	defer r.Close()
+}
+
+func newIndependentCloser(io.ReadCloser) *ptrCloser {
+	return &ptrCloser{}
+}
+
+func createsIndependentCloserFromBorrowed(r *http.Request) {
+	a := newIndependentCloser(r.Body) // want "^Close is not called( on a)?$"
+	_ = a
+}
+
+func CloserWrapper(c io.Closer) io.Closer {
+	return c
+}
+
+func callsLocalWrap() {
+	aa := &ptrCloser{}     // want "Close is not called( on aa)?$"
+	a := CloserWrapper(aa) // want "Close is not called( on a)?$"
+	_ = a
+
+	bb := &ptrCloser{} // should not be flagged, since we call Close on b which wraps bb
+	b := CloserWrapper(bb)
+	b.Close()
+
+	cc := &ptrCloser{}
+	c := CloserWrapper(cc) // should not be flagged, since we call Close on cc which c wraps
+	_ = c
+	cc.Close()
+}
+
+// imitating  http.MaxBytesReader
+func CloserWrapper2(c io.Closer) io.Closer {
+	return &maxBytesReader{r: c}
+}
+
+type maxBytesReader struct {
+	r io.Closer
+}
+
+func (l *maxBytesReader) Close() error {
+	return l.r.Close()
+}
+func callsLocalWrap2() {
+	aa := &ptrCloser{}      // want "Close is not called( on aa)?$"
+	a := CloserWrapper2(aa) // want "Close is not called( on a)?$"
+	_ = a
+
+	bb := &ptrCloser{} // should not be flagged, since we call Close on b which wraps bb
+	b := CloserWrapper2(bb)
+	b.Close()
+
+	cc := &ptrCloser{}
+	c := CloserWrapper2(cc) // should not be flagged, since we call Close on cc which c wraps
+	_ = c
+	cc.Close()
 }
 
 /*

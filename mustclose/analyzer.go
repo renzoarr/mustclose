@@ -51,8 +51,9 @@ func run(cfg *Config) func(pass *analysis.Pass) (interface{}, error) {
 		}
 		var diags []analysis.Diagnostic
 		cleanupProducers := cleanupFunctionProducers(srcFuncs)
+		wrapperProducers := closerWrapperProducers(srcFuncs)
 		for _, fn := range srcFuncs {
-			diags = append(diags, analyzeFunc(fn, cleanupProducers)...)
+			diags = append(diags, analyzeFunc(fn, cleanupProducers, wrapperProducers)...)
 		}
 
 		sort.Slice(diags, func(i, j int) bool { return diags[i].Pos < diags[j].Pos })
@@ -65,7 +66,7 @@ func run(cfg *Config) func(pass *analysis.Pass) (interface{}, error) {
 
 // analyzeFunc reports closer values created in fn that are neither closed nor
 // have their ownership transferred out of the function.
-func analyzeFunc(fn *ssa.Function, cleanupProducers map[*ssa.Function]bool) []analysis.Diagnostic {
+func analyzeFunc(fn *ssa.Function, cleanupProducers map[*ssa.Function]bool, wrapperProducers map[*ssa.Function]int) []analysis.Diagnostic {
 	if fn.Blocks == nil {
 		return nil // external or generic function without a body
 	}
@@ -122,7 +123,7 @@ func analyzeFunc(fn *ssa.Function, cleanupProducers map[*ssa.Function]bool) []an
 				if isBorrowedPointerCloserOrigin(v) {
 					continue // pointer closer borrowed from a parameter (e.g. w.(*os.File))
 				}
-				if !isHandled(v) {
+				if !isHandled(v, wrapperProducers) {
 					report(originPos(v), cleanup, valNames[v])
 				}
 				continue
@@ -259,8 +260,9 @@ func closerValueOrigin(instr ssa.Instruction) ssa.Value {
 	case *ssa.Call:
 		// A single closer return value (whether assigned or used as a bare
 		// statement: both look identical after SSA lifting).
-		// Skip no-op closer factories like io.NopCloser.
-		if implementsCloser(it.Type()) && !isNopCloser(it) {
+		// Skip no-op closer factories like io.NopCloser and transparent closer
+		// wrappers, which do not introduce an independent close obligation.
+		if implementsCloser(it.Type()) && !isNopCloser(it) && !isCloserWrapperCall(it.Common()) {
 			return it
 		}
 	case *ssa.Extract:
@@ -284,16 +286,16 @@ func closerValueOrigin(instr ssa.Instruction) ssa.Value {
 func discardedCloserResult(instr ssa.Instruction) (token.Pos, bool) {
 	switch it := instr.(type) {
 	case *ssa.Go:
-		if signatureReturnsCloser(it.Common()) && !isNopCloser(it) {
+		if signatureReturnsCloser(it.Common()) && !isNopCloser(it) && !isCloserWrapperCall(it.Common()) {
 			return it.Pos(), true
 		}
 	case *ssa.Defer:
-		if signatureReturnsCloser(it.Common()) && !isNopCloser(it) {
+		if signatureReturnsCloser(it.Common()) && !isNopCloser(it) && !isCloserWrapperCall(it.Common()) {
 			return it.Pos(), true
 		}
 	case *ssa.Call:
 		// Bare call statement with single-value closer result (no referrers)
-		if implementsCloser(it.Type()) && !isNopCloser(it) {
+		if implementsCloser(it.Type()) && !isNopCloser(it) && !isCloserWrapperCall(it.Common()) {
 			refs := it.Referrers()
 			if refs == nil || len(*refs) == 0 {
 				return it.Pos(), true
@@ -306,7 +308,7 @@ func discardedCloserResult(instr ssa.Instruction) (token.Pos, bool) {
 		}
 		for i := 0; i < tuple.Len(); i++ {
 			if implementsCloser(tuple.At(i).Type()) && !hasExtract(it, i) {
-				if !isNopCloser(it) {
+				if !isNopCloser(it) && !isCloserWrapperCall(it.Common()) {
 					return it.Pos(), true
 				}
 			}
@@ -363,19 +365,304 @@ func isNopCloser(cc interface{}) bool {
 
 // todo: change this into a user configurable allowlist?
 func isNopCloserCall(common *ssa.CallCommon) bool {
-	callee := common.StaticCallee()
-	if callee == nil {
-		return false
-	}
-	pkg := callee.Pkg
-	if pkg == nil {
-		return false
-	}
 	// Allowlist of functions that return no-op closers.
 	// Format: "package/path.FuncName"
-	fqn := pkg.Pkg.Path() + "." + callee.Name()
-	switch fqn {
+	switch staticCalleeName(common) {
 	case "io.NopCloser":
+		return true
+	}
+	return false
+}
+
+// closerWrapperArgs lists transparent closer wrappers and the argument whose
+// close obligation is represented by the result. Closing the result closes the
+// argument; ignoring the result introduces no additional resource to close.
+//
+// External function bodies are unavailable to the analyzer's current
+// per-package SSA pass, so this behavior cannot safely be inferred from a
+// function's signature alone. This could be generalized by analyzing
+// dependencies and exporting/importing analysis facts that describe which
+// parameter's close obligation is represented by a function's result.
+var closerWrapperArgs = map[string]int{
+	"net/http.MaxBytesReader": 1,
+}
+
+func isCloserWrapperCall(common *ssa.CallCommon) bool {
+	_, ok := closerWrapperArgs[staticCalleeName(common)]
+	return ok
+}
+
+func wrappedCloserArg(common *ssa.CallCommon, wrapperProducers map[*ssa.Function]int) (ssa.Value, bool) {
+	index, ok := closerWrapperArgs[staticCalleeName(common)]
+	if !ok {
+		if callee := common.StaticCallee(); callee != nil {
+			index, ok = wrapperProducers[callee]
+		}
+	}
+	if !ok || index >= len(common.Args) {
+		return nil, false
+	}
+	return common.Args[index], true
+}
+
+func staticCalleeName(common *ssa.CallCommon) string {
+	callee := common.StaticCallee()
+	if callee == nil || callee.Pkg == nil {
+		return ""
+	}
+	return callee.Pkg.Pkg.Path() + "." + callee.Name()
+}
+
+// closerWrapperProducers identifies functions whose closer result closes one of
+// their closer-typed parameters, either by returning the parameter unchanged or
+// by delegating Close on the result to that parameter.
+func closerWrapperProducers(functions []*ssa.Function) map[*ssa.Function]int {
+	producers := make(map[*ssa.Function]int)
+	for _, fn := range functions {
+		if idx, ok := transparentCloserWrapperParam(fn); ok {
+			producers[fn] = idx
+			continue
+		}
+		if idx, ok := delegatingCloserWrapperParam(fn, functions); ok {
+			producers[fn] = idx
+		}
+	}
+	return producers
+}
+
+func transparentCloserWrapperParam(fn *ssa.Function) (int, bool) {
+	if fn.Blocks == nil {
+		return 0, false
+	}
+	results := fn.Signature.Results()
+	if results.Len() != 1 || !implementsCloser(results.At(0).Type()) {
+		return 0, false
+	}
+	params := fn.Params
+	if len(params) == 0 {
+		return 0, false
+	}
+	var paramIndex int
+	var found bool
+	for _, block := range fn.Blocks {
+		for _, instr := range block.Instrs {
+			ret, ok := instr.(*ssa.Return)
+			if !ok {
+				continue
+			}
+			if len(ret.Results) != 1 {
+				return 0, false
+			}
+			idx, ok := parameterIndex(ret.Results[0], params)
+			if !ok || !implementsCloser(params[idx].Type()) {
+				return 0, false
+			}
+			if found && idx != paramIndex {
+				return 0, false
+			}
+			paramIndex = idx
+			found = true
+		}
+	}
+	return paramIndex, found
+}
+
+func parameterIndex(v ssa.Value, params []*ssa.Parameter) (int, bool) {
+	for {
+		switch vv := v.(type) {
+		case *ssa.Parameter:
+			for i, p := range params {
+				if p == vv {
+					return i, true
+				}
+			}
+			return 0, false
+		case *ssa.MakeInterface:
+			v = vv.X
+		case *ssa.ChangeInterface:
+			v = vv.X
+		case *ssa.Convert:
+			v = vv.X
+		case *ssa.UnOp:
+			if vv.Op != token.MUL {
+				return 0, false
+			}
+			v = vv.X
+		default:
+			return 0, false
+		}
+	}
+}
+
+// delegatingCloserWrapperParam reports whether fn returns a closer that
+// forwards its Close method to one of fn's closer-typed parameters.
+func delegatingCloserWrapperParam(fn *ssa.Function, functions []*ssa.Function) (int, bool) {
+	if fn.Blocks == nil {
+		return 0, false
+	}
+	results := fn.Signature.Results()
+	if results.Len() != 1 || !implementsCloser(results.At(0).Type()) {
+		return 0, false
+	}
+	if len(fn.Params) == 0 {
+		return 0, false
+	}
+
+	var paramIndex, fieldIndex int
+	var aggregate *ssa.Alloc
+	var found bool
+	for _, block := range fn.Blocks {
+		for _, instr := range block.Instrs {
+			store, ok := instr.(*ssa.Store)
+			if !ok {
+				continue
+			}
+			fieldAddr, ok := store.Addr.(*ssa.FieldAddr)
+			if !ok {
+				continue
+			}
+			alloc, ok := aggregateAlloc(fieldAddr.X)
+			if !ok {
+				continue
+			}
+			idx, ok := parameterIndex(store.Val, fn.Params)
+			if !ok || !implementsCloser(fn.Params[idx].Type()) {
+				continue
+			}
+			if found && (paramIndex != idx || fieldIndex != fieldAddr.Field || aggregate != alloc) {
+				return 0, false
+			}
+			paramIndex = idx
+			fieldIndex = fieldAddr.Field
+			aggregate = alloc
+			found = true
+		}
+	}
+	if !found {
+		return 0, false
+	}
+	for _, block := range fn.Blocks {
+		for _, instr := range block.Instrs {
+			ret, ok := instr.(*ssa.Return)
+			if !ok {
+				continue
+			}
+			if len(ret.Results) != 1 || !returnsAggregate(ret.Results[0], aggregate) {
+				return 0, false
+			}
+		}
+	}
+	if !closeMethodDelegatesToField(functions, aggregate.Type(), fieldIndex) {
+		return 0, false
+	}
+	return paramIndex, true
+}
+
+func aggregateAlloc(v ssa.Value) (*ssa.Alloc, bool) {
+	for {
+		switch vv := v.(type) {
+		case *ssa.Alloc:
+			return vv, true
+		case *ssa.UnOp:
+			if vv.Op != token.MUL {
+				return nil, false
+			}
+			v = vv.X
+		default:
+			return nil, false
+		}
+	}
+}
+
+func returnsAggregate(v ssa.Value, alloc *ssa.Alloc) bool {
+	for {
+		switch vv := v.(type) {
+		case *ssa.MakeInterface:
+			v = vv.X
+		case *ssa.ChangeInterface:
+			v = vv.X
+		case *ssa.Convert:
+			v = vv.X
+		default:
+			a, ok := aggregateAlloc(v)
+			return ok && a == alloc
+		}
+	}
+}
+
+func closeMethodDelegatesToField(functions []*ssa.Function, aggregateType types.Type, fieldIndex int) bool {
+	receiverType := aggregateType
+	if _, ok := receiverType.(*types.Pointer); !ok {
+		receiverType = types.NewPointer(aggregateType)
+	}
+	for _, closeFn := range functions {
+		if closeFn.Signature.Recv() == nil || closeFn.Name() != "Close" || closeFn.Blocks == nil {
+			continue
+		}
+		if !types.Identical(closeFn.Signature.Recv().Type(), receiverType) {
+			continue
+		}
+		recv := closeFn.Params[0]
+		for _, block := range closeFn.Blocks {
+			for _, instr := range block.Instrs {
+				call, ok := instr.(ssa.CallInstruction)
+				if !ok || !call.Common().IsInvoke() || call.Common().Method.Name() != "Close" {
+					continue
+				}
+				if closesViaReceiverField(call.Common().Value, recv, fieldIndex) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	return false
+}
+
+func closesViaReceiverField(v ssa.Value, recv ssa.Value, fieldIndex int) bool {
+	seen := map[ssa.Value]bool{}
+	var trace func(v ssa.Value) bool
+	trace = func(v ssa.Value) bool {
+		if seen[v] {
+			return false
+		}
+		seen[v] = true
+		switch vv := v.(type) {
+		case *ssa.FieldAddr:
+			return vv.Field == fieldIndex && fieldReceiver(vv.X, recv)
+		case *ssa.Field:
+			return vv.Field == fieldIndex && fieldReceiver(vv.X, recv)
+		case *ssa.UnOp:
+			return trace(vv.X)
+		case *ssa.MakeInterface:
+			return trace(vv.X)
+		case *ssa.ChangeInterface:
+			return trace(vv.X)
+		default:
+			return false
+		}
+	}
+	return trace(v)
+}
+
+func wrapperValueIdentity(v ssa.Value) ssa.Value {
+	for {
+		switch vv := v.(type) {
+		case *ssa.MakeInterface:
+			v = vv.X
+		case *ssa.ChangeInterface:
+			v = vv.X
+		default:
+			return v
+		}
+	}
+}
+
+func fieldReceiver(base, recv ssa.Value) bool {
+	if base == recv {
+		return true
+	}
+	if un, ok := base.(*ssa.UnOp); ok && un.Op == token.MUL && un.X == recv {
 		return true
 	}
 	return false
@@ -383,7 +670,7 @@ func isNopCloserCall(common *ssa.CallCommon) bool {
 
 // isHandled reports whether the closer value is closed or its ownership escapes
 // the current function, by walking the value's referrers
-func isHandled(root ssa.Value) bool {
+func isHandled(root ssa.Value, wrapperProducers map[*ssa.Function]int) bool {
 	visited := map[ssa.Value]bool{}
 	var walk func(v ssa.Value) bool
 
@@ -418,6 +705,14 @@ func isHandled(root ssa.Value) bool {
 			return false
 		}
 		visited[v] = true
+		// Closing the wrapped argument also satisfies a wrapper call result.
+		if call, ok := v.(*ssa.Call); ok {
+			if wrapped, ok := wrappedCloserArg(call.Common(), wrapperProducers); ok {
+				if walk(wrapperValueIdentity(wrapped)) {
+					return true
+				}
+			}
+		}
 		refs := v.Referrers()
 		if refs == nil {
 			return false
@@ -428,6 +723,14 @@ func isHandled(root ssa.Value) bool {
 				// Close invoked on v, or v captured by a deferred/go closure.
 				if isCloseCall(it.Common(), v) {
 					return true
+				}
+				// A transparent wrapper transfers this value's close obligation
+				// to its result. Follow that result so closing or returning the
+				// wrapper also handles the wrapped closer.
+				if wrapped, ok := wrappedCloserArg(it.Common(), wrapperProducers); ok && wrapperValueIdentity(wrapped) == wrapperValueIdentity(v) {
+					if result, ok := instr.(ssa.Value); ok && walk(result) {
+						return true
+					}
 				}
 				// v is being invoked as a function value (e.g. a bound method value or
 				// an anonymous closure that captures the closer). Conservatively treat
